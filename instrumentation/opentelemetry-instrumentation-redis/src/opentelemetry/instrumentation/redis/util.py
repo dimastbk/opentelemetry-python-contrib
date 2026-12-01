@@ -7,6 +7,8 @@ Some utils used by the redis integration
 
 from __future__ import annotations
 
+import re
+from ipaddress import IPv6Address
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -56,28 +58,54 @@ if TYPE_CHECKING:
 _FIELD_TYPES = ["NUMERIC", "TEXT", "GEO", "TAG", "VECTOR"]
 
 
+def _sentinel_endpoint(host: object, port: object) -> str | None:
+    if not isinstance(host, str) or not isinstance(port, (int, str)) or isinstance(port, bool):
+        return None
+    try:
+        port = int(port)
+        if not 0 < port <= 65535:
+            return None
+        if ":" in host:
+            if host.startswith("[") and host.endswith("]"):
+                host = host[1:-1]
+            # Validate the optional IPv6 scope as well as the address itself.
+            address, separator, scope = host.partition("%")
+            if separator and not re.fullmatch(r"[\w.-]+", scope):
+                return None
+            IPv6Address(address)
+            host = f"[{host}]"
+        elif not re.fullmatch(r"[\w.-]+", host):
+            return None
+    except ValueError:
+        return None
+    return f"{host}:{port}"
+
+
 def _sentinel_server_address(
     pool: SentinelConnectionPool | AsyncSentinelConnectionPool,
 ) -> str | None:
     service_name = pool.service_name
     if not isinstance(service_name, str) or not service_name:
         return None
+    try:
+        encoded_name = quote(service_name, safe="")
+    except UnicodeEncodeError:
+        return None
+
     endpoints = []
-    for client in getattr(pool.sentinel_manager, "sentinels", ()):
+    # Discovery can reorder the manager's list while endpoints are being formatted.
+    for client in tuple(getattr(pool.sentinel_manager, "sentinels", ())):
         client_pool = getattr(client, "connection_pool", None)
         conn_kwargs = getattr(client_pool, "connection_kwargs", {})
-        host = conn_kwargs.get("host")
-        port = conn_kwargs.get("port")
-        if not isinstance(host, str) or not host or not isinstance(port, int):
+        endpoint = _sentinel_endpoint(conn_kwargs.get("host"), conn_kwargs.get("port"))
+        if endpoint is None:
             return None
-        if ":" in host and not host.startswith("["):
-            host = f"[{host}]"
-        endpoints.append(f"{host}:{port}")
+        endpoints.append(endpoint)
 
     if not endpoints:
         return None
     # redis-py can move a responsive Sentinel to the front of its list.
-    return f"{','.join(sorted(endpoints))}/{quote(service_name, safe='')}"
+    return f"{','.join(sorted(endpoints))}/{encoded_name}"
 
 
 def _extract_conn_attributes(

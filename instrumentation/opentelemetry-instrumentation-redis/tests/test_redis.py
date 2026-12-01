@@ -951,7 +951,7 @@ class TestRedisSemconvConfiguration(TestBase):
     @stability_mode("http/dup")
     def test_sentinel_primary_address(self) -> None:
         self.re_instrument_and_clear_exporter()
-        sentinel = Sentinel([("sentinel-b", 26380), ("sentinel-a", 26379)])
+        sentinel = Sentinel([("sentinel-b", "26380"), ("sentinel-a", 26379)])
         client = sentinel.master_for("mymaster")
 
         with mock.patch.object(client, "connection"):
@@ -971,19 +971,47 @@ class TestRedisSemconvConfiguration(TestBase):
                 self.assertNotIn(attribute, span.attributes)
 
     @stability_mode("http")
+    def test_reorder_during_address_collection(self) -> None:
+        self.re_instrument_and_clear_exporter()
+        sentinel = Sentinel([("a", 26379), ("b", 26379)])
+        client = sentinel.master_for("master")
+        first = sentinel.sentinels[0]
+
+        def reorder() -> object:
+            sentinel.sentinels.reverse()
+            return first.connection_pool
+
+        # Simulate concurrent discovery moving the first endpoint after it was read.
+        proxy = mock.Mock()
+        type(proxy).connection_pool = mock.PropertyMock(side_effect=reorder)
+        sentinel.sentinels[0] = proxy
+        with mock.patch.object(client.connection_pool, "get_connection"):
+            client.get("key")
+
+        (span,) = self.memory_exporter.get_finished_spans()
+        self.assertEqual(span.attributes[SERVER_ADDRESS], "a:26379,b:26379/master")
+
+    @stability_mode("http")
     def test_sentinel_discovery_failure(self) -> None:
         self.re_instrument_and_clear_exporter()
-        for endpoints, expected in (([("sentinel-a", 26379)], "sentinel-a:26379/mymaster"), ([], None)):
-            with self.subTest(endpoints=endpoints):
+        for endpoints, service, expected in (
+            ([("sentinel-a", 26379)], "my/master", "sentinel-a:26379/my%2Fmaster"),
+            ([], "mymaster", None),
+            ([("sentinel-a", 26379), ("redis://user:password@host", 26379)], "mymaster", None),
+            ([("user@host", 26379)], "mymaster", None),
+            ([("sentinel-a", "invalid")], "mymaster", None),
+            ([("sentinel-a", 26379)], "my\udcffmaster", None),
+        ):
+            with self.subTest(endpoints=endpoints, service=service):
                 self.memory_exporter.clear()
                 sentinel = Sentinel(endpoints)
-                client = sentinel.master_for("mymaster")
+                client = sentinel.master_for(service)
                 error = MasterNotFoundError("Discovery failed")
                 with mock.patch.object(sentinel, "discover_master", side_effect=error) as discover:
                     with self.assertRaises(MasterNotFoundError) as raised:
                         client.get("key")
 
-                discover.assert_called_once_with("mymaster")
+                discover.assert_called_once_with(service)
                 self.assertIs(raised.exception, error)
                 (span,) = self.memory_exporter.get_finished_spans()
                 self.assertEqual(span.attributes.get(SERVER_ADDRESS), expected)
