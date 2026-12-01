@@ -13,8 +13,10 @@ import pytest
 import redis
 import redis.asyncio
 from fakeredis.aioredis import FakeRedis
+from redis.asyncio.sentinel import Sentinel as AsyncSentinel
 from redis.exceptions import ConnectionError as redis_ConnectionError
 from redis.exceptions import WatchError
+from redis.sentinel import MasterNotFoundError, Sentinel
 
 from opentelemetry import trace
 from opentelemetry.instrumentation._semconv import (
@@ -595,6 +597,33 @@ class TestRedisAsync(TestBase, IsolatedAsyncioTestCase):
         self.instrumentor = RedisInstrumentor()
         self.client: FakeRedis = FakeRedis()
 
+    async def test_sentinel_replica_address(self) -> None:
+        stability = _OpenTelemetrySemanticConventionStability
+        with (
+            patch.dict(os.environ, {OTEL_SEMCONV_STABILITY_OPT_IN: "http"}),
+            patch.object(stability, "_initialized", False),
+            patch.object(stability, "_OTEL_SEMCONV_STABILITY_SIGNAL_MAPPING", {}),
+        ):
+            self.instrumentor.instrument(tracer_provider=self.tracer_provider)
+        self.addCleanup(self.instrumentor.uninstrument)
+
+        sentinel = AsyncSentinel([("2001:db8::1", 26379)])
+        client = sentinel.slave_for("mymaster")
+
+        with mock.patch.object(client, "connection", AsyncMock()):
+            await client.get("key")
+
+        pipeline = client.pipeline(transaction=False).get("key")
+        with (
+            mock.patch.object(client.connection_pool, "get_connection", return_value=AsyncMock()),
+            mock.patch.object(client.connection_pool, "release"),
+        ):
+            await pipeline.execute()
+
+        for span in self.assert_span_count(2):
+            self.assertEqual(span.attributes[SERVER_ADDRESS], "[2001:db8::1]:26379/mymaster")
+            self.assertNotIn(SERVER_PORT, span.attributes)
+
     @staticmethod
     async def _redis_pipeline_operations(client: FakeRedis):
         with pytest.raises(WatchError):
@@ -918,6 +947,47 @@ class TestRedisSemconvConfiguration(TestBase):
         RedisInstrumentor().uninstrument()
         self.memory_exporter.clear()  # Clear previous spans
         RedisInstrumentor().instrument(tracer_provider=self.tracer_provider)
+
+    @stability_mode("http/dup")
+    def test_sentinel_primary_address(self) -> None:
+        self.re_instrument_and_clear_exporter()
+        sentinel = Sentinel([("sentinel-b", 26380), ("sentinel-a", 26379)])
+        client = sentinel.master_for("mymaster")
+
+        with mock.patch.object(client, "connection"):
+            client.get("key")
+
+        sentinel.sentinels.reverse()
+        pipeline = client.pipeline(transaction=False).get("key")
+        with mock.patch.object(client.connection_pool, "get_connection"):
+            pipeline.execute()
+
+        spans = self.memory_exporter.get_finished_spans()
+        self.assertEqual(len(spans), 2)
+        for span in spans:
+            self.assertEqual(span.attributes[SERVER_ADDRESS], "sentinel-a:26379,sentinel-b:26380/mymaster")
+            self.assertEqual(span.attributes[NETWORK_TRANSPORT], NetworkTransportValues.TCP.value)
+            for attribute in (SERVER_PORT, NET_PEER_NAME, NET_PEER_PORT):
+                self.assertNotIn(attribute, span.attributes)
+
+    @stability_mode("http")
+    def test_sentinel_discovery_failure(self) -> None:
+        self.re_instrument_and_clear_exporter()
+        for endpoints, expected in (([("sentinel-a", 26379)], "sentinel-a:26379/mymaster"), ([], None)):
+            with self.subTest(endpoints=endpoints):
+                self.memory_exporter.clear()
+                sentinel = Sentinel(endpoints)
+                client = sentinel.master_for("mymaster")
+                error = MasterNotFoundError("Discovery failed")
+                with mock.patch.object(sentinel, "discover_master", side_effect=error) as discover:
+                    with self.assertRaises(MasterNotFoundError) as raised:
+                        client.get("key")
+
+                discover.assert_called_once_with("mymaster")
+                self.assertIs(raised.exception, error)
+                (span,) = self.memory_exporter.get_finished_spans()
+                self.assertEqual(span.attributes.get(SERVER_ADDRESS), expected)
+                self.assertNotIn(SERVER_PORT, span.attributes)
 
     @stability_mode("")
     def test_pipeline_default_mode(self):

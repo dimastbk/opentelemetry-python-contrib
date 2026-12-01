@@ -8,45 +8,102 @@ Some utils used by the redis integration
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from opentelemetry.instrumentation._semconv import (
+    _report_new,
     _set_db_redis_database_index,
     _set_db_system,
     _set_http_net_peer_name_client,
     _set_http_peer_port_client,
     _set_net_transport,
+    _StabilityMode,
 )
 from opentelemetry.semconv.attributes.network_attributes import (
     NetworkTransportValues,
 )
+from opentelemetry.semconv.attributes.server_attributes import SERVER_ADDRESS
 from opentelemetry.semconv.trace import (
     DbSystemValues,
     NetTransportValues,
 )
 from opentelemetry.trace import Span
 
+try:
+    from redis import sentinel
+except ImportError:
+    sentinel = None
+
+try:
+    from redis.asyncio import sentinel as async_sentinel
+except ImportError:
+    async_sentinel = None
+
 if TYPE_CHECKING:
+    from redis.asyncio.connection import ConnectionPool as AsyncConnectionPool
+    from redis.asyncio.sentinel import SentinelConnectionPool as AsyncSentinelConnectionPool
+    from redis.connection import ConnectionPool
+    from redis.sentinel import SentinelConnectionPool
+
     from opentelemetry.instrumentation.redis.custom_types import (
         AsyncPipelineInstance,
         AsyncRedisInstance,
         PipelineInstance,
         RedisInstance,
     )
+    from opentelemetry.util.types import AttributeValue
 
 _FIELD_TYPES = ["NUMERIC", "TEXT", "GEO", "TAG", "VECTOR"]
 
 
-def _extract_conn_attributes(conn_kwargs, db_sem_conv_opt_in_mode, http_sem_conv_opt_in_mode):
+def _sentinel_server_address(
+    pool: SentinelConnectionPool | AsyncSentinelConnectionPool,
+) -> str | None:
+    service_name = pool.service_name
+    if not isinstance(service_name, str) or not service_name:
+        return None
+    endpoints = []
+    for client in getattr(pool.sentinel_manager, "sentinels", ()):
+        client_pool = getattr(client, "connection_pool", None)
+        conn_kwargs = getattr(client_pool, "connection_kwargs", {})
+        host = conn_kwargs.get("host")
+        port = conn_kwargs.get("port")
+        if not isinstance(host, str) or not host or not isinstance(port, int):
+            return None
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        endpoints.append(f"{host}:{port}")
+
+    if not endpoints:
+        return None
+    # redis-py can move a responsive Sentinel to the front of its list.
+    return f"{','.join(sorted(endpoints))}/{quote(service_name, safe='')}"
+
+
+def _extract_conn_attributes(
+    pool: ConnectionPool | AsyncConnectionPool,
+    db_sem_conv_opt_in_mode: _StabilityMode,
+    http_sem_conv_opt_in_mode: _StabilityMode,
+) -> dict[str, AttributeValue]:
     """Transform redis conn info into dict"""
-    attributes = {}
+    attributes: dict[str, AttributeValue] = {}
     _set_db_system(attributes, DbSystemValues.REDIS.value, db_sem_conv_opt_in_mode)
 
+    conn_kwargs = pool.connection_kwargs
     # redis-py may pass db=None explicitly (e.g. from_url); treat that as 0.
     db = conn_kwargs.get("db")
     if db is None:
         db = 0
     _set_db_redis_database_index(attributes, db, db_sem_conv_opt_in_mode)
-    if "path" in conn_kwargs:
+    if (sentinel is not None and isinstance(pool, sentinel.SentinelConnectionPool)) or (
+        async_sentinel is not None and isinstance(pool, async_sentinel.SentinelConnectionPool)
+    ):
+        # A Sentinel service has no single configured peer or port.
+        if _report_new(http_sem_conv_opt_in_mode):
+            address = _sentinel_server_address(pool)
+            if address is not None:
+                attributes[SERVER_ADDRESS] = address
+    elif "path" in conn_kwargs:
         _set_http_net_peer_name_client(attributes, conn_kwargs.get("path", ""), http_sem_conv_opt_in_mode)
         _set_net_transport(
             attributes,
@@ -54,6 +111,7 @@ def _extract_conn_attributes(conn_kwargs, db_sem_conv_opt_in_mode, http_sem_conv
             NetworkTransportValues.UNIX.value,
             http_sem_conv_opt_in_mode,
         )
+        return attributes
     else:
         _set_http_net_peer_name_client(
             attributes,
@@ -65,12 +123,13 @@ def _extract_conn_attributes(conn_kwargs, db_sem_conv_opt_in_mode, http_sem_conv
             conn_kwargs.get("port", 6379),
             http_sem_conv_opt_in_mode,
         )
-        _set_net_transport(
-            attributes,
-            NetTransportValues.IP_TCP.value,
-            NetworkTransportValues.TCP.value,
-            http_sem_conv_opt_in_mode,
-        )
+
+    _set_net_transport(
+        attributes,
+        NetTransportValues.IP_TCP.value,
+        NetworkTransportValues.TCP.value,
+        http_sem_conv_opt_in_mode,
+    )
 
     return attributes
 
@@ -109,8 +168,8 @@ def _value_or_none(values, n):
 def _set_connection_attributes(
     span: Span,
     conn: RedisInstance | AsyncRedisInstance,
-    db_sem_conv_opt_in_mode,
-    http_sem_conv_opt_in_mode,
+    db_sem_conv_opt_in_mode: _StabilityMode,
+    http_sem_conv_opt_in_mode: _StabilityMode,
 ) -> None:
     if (
         not span.is_recording()
@@ -119,9 +178,7 @@ def _set_connection_attributes(
     ):
         return
     span.set_attributes(
-        _extract_conn_attributes(
-            conn.connection_pool.connection_kwargs, db_sem_conv_opt_in_mode, http_sem_conv_opt_in_mode
-        )
+        _extract_conn_attributes(conn.connection_pool, db_sem_conv_opt_in_mode, http_sem_conv_opt_in_mode)
     )
 
 
